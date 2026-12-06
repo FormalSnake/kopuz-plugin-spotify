@@ -176,7 +176,11 @@ fn rootlist(api: &Api, from: usize, length: usize) -> Result<SelectedListContent
 }
 
 /// The raw message behind each of `uris`, keyed by URI, asked for in batches.
-fn extended(api: &Api, kind: ExtensionKind, uris: &[String]) -> Result<HashMap<String, Vec<u8>>> {
+pub(crate) fn extended(
+    api: &Api,
+    kind: ExtensionKind,
+    uris: &[String],
+) -> Result<HashMap<String, Vec<u8>>> {
     let mut found = HashMap::with_capacity(uris.len());
     for chunk in uris.chunks(BATCH) {
         let response: BatchedExtensionResponse = api.spclient_proto(

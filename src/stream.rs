@@ -8,14 +8,18 @@ use std::time::Duration;
 
 use kopuz_plugin_sdk::tcp::Stream;
 use kopuz_plugin_sdk::{Result, SourceError, StreamInfo, StreamQuality};
+use librespot_protocol::extension_kind::ExtensionKind;
 use librespot_protocol::metadata::audio_file::Format;
 use librespot_protocol::metadata::{AudioFile, Track};
 use librespot_protocol::storage_resolve::StorageResolveResponse;
 use librespot_protocol::storage_resolve::storage_resolve_response::Result as Storage;
+use protobuf::Message as _;
+use protobuf::UnknownValueRef;
+use protobuf::well_known_types::empty::Empty;
 
 use crate::ap::{Connection, KeyError, Login, LoginError, Session};
 use crate::api::{Api, backend};
-use crate::ids;
+use crate::{catalog, ids};
 
 /// Every file is encrypted in CTR mode from this same counter block.
 const AUDIO_IV: [u8; 16] = [
@@ -206,6 +210,57 @@ fn playable(track: &Track) -> Option<&Track> {
         .find(|candidate| !candidate.file.is_empty())
 }
 
+/// The track as the client reads it, from extended metadata. The older
+/// `/metadata/4` endpoint answers for some tracks with neither files nor
+/// alternatives, so it is only asked when extended metadata has nothing.
+fn track_metadata(api: &Api, uri: &str, gid: &[u8; 16]) -> Result<Track> {
+    let extended = catalog::extended(api, ExtensionKind::TRACK_V4, &[uri.to_string()])?
+        .remove(uri)
+        .and_then(|bytes| Track::parse_from_bytes(&bytes).ok());
+    match extended {
+        Some(track) => Ok(track),
+        None => api.spclient_proto("GET", &format!("/metadata/4/track/{}", ids::hex(gid)), None),
+    }
+}
+
+/// The track's files from the audio-files extension.
+fn audio_files(api: &Api, uri: &str) -> Result<Vec<AudioFile>> {
+    Ok(
+        catalog::extended(api, ExtensionKind::AUDIO_FILES, &[uri.to_string()])?
+            .remove(uri)
+            .map(|bytes| audio_files_from(&bytes))
+            .unwrap_or_default(),
+    )
+}
+
+/// The `AudioFile` of each `ExtendedAudioFile` (field 1) in an
+/// `AudioFilesExtensionResponse` (field 1). librespot-protocol does not
+/// compile that schema, so both levels are read as unknown fields.
+fn audio_files_from(bytes: &[u8]) -> Vec<AudioFile> {
+    length_delimited(bytes, 1)
+        .into_iter()
+        .flat_map(|extended| length_delimited(&extended, 1))
+        .filter_map(|file| AudioFile::parse_from_bytes(&file).ok())
+        .collect()
+}
+
+/// Each length-delimited value of field `number` in a message.
+fn length_delimited(bytes: &[u8], number: u32) -> Vec<Vec<u8>> {
+    let Ok(message) = Empty::parse_from_bytes(bytes) else {
+        return Vec::new();
+    };
+    message
+        .special_fields
+        .unknown_fields()
+        .iter()
+        .filter(|(field, _)| *field == number)
+        .filter_map(|(_, value)| match value {
+            UnknownValueRef::LengthDelimited(value) => Some(value.to_vec()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A URL on a host the manifest lists, which is all the host will fetch.
 fn cdn_url(urls: &[String]) -> Option<&String> {
     urls.iter().find(|url| {
@@ -228,23 +283,27 @@ pub fn resolve(
 ) -> Result<StreamInfo> {
     let gid = ids::gid_from_base62(item_id)
         .ok_or_else(|| SourceError::InvalidInput(format!("{item_id} is not a Spotify track id")))?;
-    let track: Track = api.spclient_proto(
-        "GET",
-        &format!("/metadata/4/track/{}", ids::hex(&gid)),
-        None,
-    )?;
-    let source = playable(&track)
-        .ok_or_else(|| backend(format!("\"{}\" has no audio on Spotify here", track.name())))?;
-    let (format, file_id) = pick(&source.file, quality).ok_or_else(|| {
+    let uri = format!("spotify:track:{item_id}");
+    let track = track_metadata(api, &uri, &gid)?;
+    let (source, files) = match playable(&track) {
+        Some(source) => (source, source.file.clone()),
+        // The track message lists no files for some of the catalogue, and the
+        // audio-files extension still does; those files belong to the track itself.
+        None => (&track, audio_files(api, &uri)?),
+    };
+    if files.is_empty() {
+        return Err(backend(format!(
+            "\"{}\" has no audio on Spotify here",
+            track.name()
+        )));
+    }
+    let (format, file_id) = pick(&files, quality).ok_or_else(|| {
         backend(format!(
             "Spotify offers \"{}\" in no format Kopuz can play",
             track.name()
         ))
     })?;
-    let key_gid: [u8; 16] = source
-        .gid()
-        .try_into()
-        .map_err(|_| backend("Spotify's track has no id"))?;
+    let key_gid: [u8; 16] = source.gid().try_into().unwrap_or(gid);
 
     // Asked for before the file is located, so an account that may not
     // stream hears why instead of a decoder error.
@@ -342,6 +401,36 @@ mod tests {
 
         track.file.push(file(Format::OGG_VORBIS_320, 8));
         assert_eq!(playable(&track).map(Track::gid), Some(&[1u8; 16][..]));
+    }
+
+    fn field(number: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![(number << 3) | 2, u8::try_from(payload.len()).unwrap()];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn the_audio_files_extension_yields_each_file_it_lists() {
+        let ogg = file(Format::OGG_VORBIS_320, 5).write_to_bytes().unwrap();
+        let mp3 = file(Format::MP3_160, 6).write_to_bytes().unwrap();
+        let mut first = field(1, &ogg);
+        // average_bitrate, a varint the reader passes over.
+        first.extend_from_slice(&[4 << 3, 0x80, 0x10]);
+        let mut response = field(1, &first);
+        response.extend(field(1, &field(1, &mp3)));
+        response.extend(field(4, &[7; 16]));
+
+        let files = audio_files_from(&response);
+        assert_eq!(
+            files,
+            vec![file(Format::OGG_VORBIS_320, 5), file(Format::MP3_160, 6)]
+        );
+        assert_eq!(
+            pick(&files, StreamQuality::High),
+            Some((Format::OGG_VORBIS_320, [5; 20]))
+        );
+        assert!(audio_files_from(&[]).is_empty());
+        assert!(audio_files_from(&[0xff]).is_empty());
     }
 
     #[test]
