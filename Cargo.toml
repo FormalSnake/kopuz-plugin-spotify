@@ -1,6 +1,6 @@
 [package]
 name = "kopuz-plugin-spotify"
-version = "0.1.1"
+version = "0.1.3"
 authors = ["FormalSnake"]
 edition = "2024"
 rust-version = "1.95.0"
@@ -17,7 +17,7 @@ print_stdout = "deny"
 print_stderr = "deny"
 
 [dependencies]
-kopuz-plugin-sdk = { git = "https://github.com/Kopuz-org/kopuz", rev = "afb1513e57161e23f1dd36eba785855096b90856" }
+kopuz-plugin-sdk = { git = "https://github.com/Kopuz-org/kopuz", rev = "9aa2b10a1428246e56cc056e28edfbf9facc55fa" }
 base64 = "0.22"
 hmac = "0.12"
 librespot-protocol = { version = "0.8.0", default-features = false }
