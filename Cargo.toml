@@ -1,6 +1,6 @@
 [package]
 name = "kopuz-plugin-spotify"
-version = "0.1.3"
+version = "1.3.0"
 authors = ["FormalSnake"]
 edition = "2024"
 rust-version = "1.95.0"
