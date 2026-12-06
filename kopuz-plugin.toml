@@ -1,6 +1,6 @@
 id = "spotify-premium"
 name = "Spotify Premium"
-version = "0.1.1"
+version = "0.1.2"
 api = "0.2"
 description = "Your Spotify library, liked songs and playlists, with search across the catalogue. Playback needs Spotify Premium."
 

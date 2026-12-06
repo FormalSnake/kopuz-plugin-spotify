@@ -125,6 +125,7 @@ impl Source for Spotify {
         Ok(TrackPage {
             tracks: catalog::tracks(&self.api, &page)?,
             next: (end < liked.len()).then(|| end.to_string()),
+            basis: None,
         })
     }
 
